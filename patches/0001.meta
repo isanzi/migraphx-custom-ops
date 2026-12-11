@@ -1,0 +1,3 @@
+REL="src/targets/gpu/kernels/include/migraphx/kernels/nonmaxsuppression.hpp"
+FUNC="nms_filter_per_block"
+BASE_FUNC_MD5="a52a4fe9c48a43bb4e63082aa1dec2f3"

@@ -1,0 +1,79 @@
+--- a/src/targets/gpu/kernels/include/migraphx/kernels/nonmaxsuppression.hpp
++++ b/src/targets/gpu/kernels/include/migraphx/kernels/nonmaxsuppression.hpp
+@@ -266,19 +266,37 @@
+     const index_int block_id = idx.group;
+     const int batch_idx      = block_id / NumClasses;
+     const int class_idx      = block_id % NumClasses;
+-    // TODO: use bits for removed mask
+-    __shared__ uninitialized_buffer<uint8_t, NumBoxes> removed;
++    // Bit-packed removed mask: 32x less shared memory than uint8_t[NumBoxes].
++    constexpr index_int NumWords = (NumBoxes + 31) / 32;
++    __shared__ uninitialized_buffer<uint32_t, NumWords> removed_bits;
+     // Match the ref op: only filter by score when score_threshold > 0.
+     const bool do_score_filter = score_thr > 0.f;
++    // Initialize: pack 32 score-filtered bits per word.
+     idx.local_stride(
+-        NumBoxes, [&](auto i) { removed[i] = (do_score_filter and sorted_scores[i] < score_thr); });
++        NumWords, [&](auto w) {
++            uint32_t word = 0;
++            for(index_int b = 0; b < 32; ++b)
++            {
++                const index_int i = w * 32 + b;
++                if(i < NumBoxes and do_score_filter and sorted_scores[i] < score_thr)
++                    word |= (uint32_t{1} << b);
++            }
++            removed_bits[w] = word;
++        });
+     __syncthreads();
+-    // sequential per-block greedy filter to match greedy NMS algorithm
+-    auto num_selected = block_sync_copy_index_if_n(
+-        NumBoxes,
+-        max_output,
+-        [&](auto i) { return not removed[i]; },
+-        [&](auto i, auto output_idx) {
++    // sequential per-block greedy filter to match greedy NMS algorithm.
++    // pred() reads only block-shared state, so the branch is uniform across the
++    // block and __syncthreads() may live inside it. Iterations whose box is
++    // already suppressed perform no writes, so their barrier can be skipped;
++    // every write-producing iteration still ends with a full block barrier,
++    // which is what makes the following reads consistent.
++    index_int num_selected = 0;
++    for(index_int i = 0; i < NumBoxes and num_selected < max_output; ++i)
++    {
++        if((removed_bits[i >> 5] & (uint32_t{1} << (i & 31))) != 0)
++            continue; // no writes in this iteration -> barrier not required
++        {
++            auto output_idx = num_selected++;
+             if(idx.local == 0)
+             {
+                 // copy over box on thread 0
+@@ -287,11 +305,25 @@
+                 copy(tmp.begin(), tmp.end(), output_iter);
+             }
+             auto start = i + 1;
+-            idx.local_stride(NumBoxes - start, [&](auto ls) {
+-                auto j = start + ls;
+-                removed[j] |= mask[nms_packed_idx(i, j, NumBoxes)];
++            // Word-parallel: each thread owns a disjoint 32-box word, so the
++            // read-modify-write on removed_bits[w] is race free (no atomics needed).
++            constexpr index_int LastWord = (NumBoxes + 31) / 32;
++            const index_int first_word = start / 32;
++            idx.local_stride(LastWord - first_word, [&](auto ws) {
++                const index_int w  = first_word + ws;
++                const index_int lo = (w == first_word) ? start : w * 32;
++                const index_int hi = min(index_int{w * 32 + 32}, NumBoxes);
++                uint32_t word = removed_bits[w];
++                for(index_int j = lo; j < hi; ++j)
++                {
++                    if(mask[nms_packed_idx(i, j, NumBoxes)])
++                        word |= (uint32_t{1} << (j & 31));
++                }
++                removed_bits[w] = word;
+             });
+-        });
++        }
++        __syncthreads(); // every write-producing iteration ends with a barrier
++    }
+ 
+     if(idx.local == 0)
+         bc_counts[block_id] = num_selected;
